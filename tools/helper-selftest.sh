@@ -300,6 +300,17 @@ fresh; printf '10.1.0.0/16\n' > "$ST/routes.wanted"; printf 'ok.test vpn 53\n' >
 Henv reason=connect TUNDEV=utun9 INTERNAL_IP4_ADDRESS=10.9.0.2 INTERNAL_IP4_DNS=10.0.0.53 "$H" --dry-run vpnc
 check 11 "vpnc: сначала маршруты и зоны, потом «подключено»" \
     all 'has "маршруты и зоны применены"' 'fline "$ST/tunnel.env" "STATE=connected"'
+fresh; printf 'ok.test vpn 53\none.test 10.0.0.9 5353\n' > "$ST/zones.wanted"
+Henv reason=reconnect TUNDEV=utun9 INTERNAL_IP4_ADDRESS=10.9.0.2 INTERNAL_IP4_DNS='10.0.0.53 bad 10.0.0.54' "$H" --dry-run vpnc
+check 19 "зона vpn получает все резолверы шлюза, своя — свой" \
+    all rc0 'has "зона: ok.test → 10.0.0.53,10.0.0.54:53"' 'has "зона: one.test → 10.0.0.9:5353"'
+eval "$(sed -n '/^resolver_body() {/,/^}/p' "$SRC")"
+check 19 "файл резолвера: строка nameserver на каждый адрес" \
+    eval '[ "$(resolver_body 10.0.0.53,10.0.0.54 5353)" = "$(printf "nameserver 10.0.0.53\nnameserver 10.0.0.54\nport 5353")" ]'
+fresh; Hin $'bad.test nope,10.0.0\nok.test 10.0.0.1\n' dns-apply
+check 19 "список без годных адресов — зона пропущена" all rc0 'has "недопустимый DNS"' 'fline "$ST/zones.state" ok.test' 'fnoline "$ST/zones.state" bad.test'
+Hin $'cookie=x\nnet 10.1.0.0/16\n' tunnel-start vpn.example.com "$HASH" split user
+check 20 "openconnect держит сессию сутки, а не 90 с" all rc0 'has "--reconnect-timeout=86400"'
 fresh; : > "$ST/paused"
 Henv reason=connect TUNDEV=utun9 INTERNAL_IP4_ADDRESS=10.9.0.2 "$H" --dry-run vpnc
 check 11 "vpnc на паузе: маршруты не применяются, статус всё равно «подключено»" \

@@ -330,6 +330,12 @@ enum AuthSelfTest {
            && WebAuth.networkFailure(NSURLErrorCannotFindHost)
            && !WebAuth.networkFailure(NSURLErrorUserAuthenticationRequired)
            && !WebAuth.networkFailure(NSURLErrorBadServerResponse))
+        let form: [String: Any] = ["title": "Log in", "fields": ["password[password]=пусто"]]
+        let blank: [String: Any] = ["title": "", "heads": [String](), "fields": [String]()]
+        func isNetwork(_ e: WebAuth.WebAuthError) -> Bool { if case .network = e { return true }; return false }
+        ok("молча: срок вышел на пустой странице — сеть, на форме — нужен человек",
+           isNetwork(WebAuth.silentTimeout(blankPage: WebAuth.pageIsBlank(blank)))
+           && !isNetwork(WebAuth.silentTimeout(blankPage: WebAuth.pageIsBlank(form))))
         // Нажатие ушло в неготовую форму: страница та же — одно повторное через 4 с.
         var rc = AutofillGate()
         let t0 = Date(timeIntervalSince1970: 1000)

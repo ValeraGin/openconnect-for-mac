@@ -517,6 +517,33 @@ STUB
         run supervise --dry-run --iterations=2 >/dev/null || true
     is "супервизор: маршрут восстанавливается каждый круг" 2 "$(grep -c 'route-add 10.0.0.0/8' "$tmp/var/helper.log" || true)"
     is "супервизор: «маршруты пропали» — строка раз, а не каждый круг" 1 "$(grep -c 'маршруты пропали' "$tmp/logs/supervisor.log" || true)"
+    # Восстановление связи: STATE=applying на секунды у процесса, живущего
+    # давно. По возрасту процесса такая сессия считалась зависшей.
+    printf 'STATE=applying\nREASON=reconnect\nTUNDEV=utun9\n' > "$tmp/var/tunnel.env"; : > "$tmp/var/helper.log"
+    sleep 1.1
+    OCMAC_STARTING_LIMIT=1 run supervise --dry-run --iterations=1 >/dev/null || true
+    hasnt "супервизор: живая сессия применяет маршруты — не гасит" "tunnel-stop" "$(cat "$tmp/var/helper.log")"
+    # Связи нет: 127.0.0.2 на 53-м порту не отвечает. Второй круг — через
+    # полчаса сна: они не считаются обрывом, а openconnect получает толчок.
+    printf 'STATE=connected\nTUNDEV=utun9\nDNS=127.0.0.2\n' > "$tmp/var/tunnel.env"; : > "$tmp/logs/supervisor.log"; : > "$tmp/var/helper.log"
+    printf '1000000\n1001800\n1001805\n' > "$tmp/clock"
+    OCMAC_SELFTEST_IFACE=en0 OCMAC_SELFTEST_CLOCK="$tmp/clock" OCMAC_RECONNECT_GRACE=100 OCMAC_SELFTEST_ROUTE="$tmp/route" OCMAC_ACCESS_EVERY=99999999999 \
+        run supervise --dry-run --iterations=3 >/dev/null || true
+    has "супервизор: проба не прошла — обрыв замечен" "связи нет 0 с" "$(cat "$tmp/logs/supervisor.log")"
+    hasnt "супервизор: сон не считается обрывом — сессия цела" "tunnel-stop" "$(cat "$tmp/var/helper.log")"
+    printf '1000000\n1000015\n1000030\n' > "$tmp/clock"; : > "$tmp/var/helper.log"
+    OCMAC_SELFTEST_IFACE=en0 OCMAC_SELFTEST_CLOCK="$tmp/clock" OCMAC_RECONNECT_GRACE=100 OCMAC_SELFTEST_ROUTE="$tmp/route" OCMAC_ACCESS_EVERY=99999999999 \
+        run supervise --dry-run --iterations=3 >/dev/null || true
+    is "супервизор: связи нет 30 с — один толчок по той же сессии" 1 "$(grep -c 'reconnect-now' "$tmp/var/helper.log" || true)"
+    printf '1000000\n1000015\n1000030\n' > "$tmp/clock"; : > "$tmp/var/helper.log"
+    OCMAC_SELFTEST_IFACE=en0 OCMAC_SELFTEST_CLOCK="$tmp/clock" OCMAC_RECONNECT_GRACE=25 OCMAC_SELFTEST_ROUTE="$tmp/route" OCMAC_ACCESS_EVERY=99999999999 \
+        run supervise --dry-run --iterations=3 >/dev/null || true
+    has "супервизор: срок без сна вышел — сессия закрывается" "tunnel-stop" "$(cat "$tmp/var/helper.log")"
+    rm -f "$tmp/clock" "$tmp/state/link-lost"
+    is "пробуждение: берутся секунды, а не микросекунды" 1798004269 \
+        "$(printf '{ sec = 1798004269, usec = 901186 } Wed Dec 23 08:37:49 2026\n' | run _selftest-fn wake_sec || true)"
+    is "DNS списком: хелпер 0.10.0 его не знает" fail "$(OCMAC_STUB_HELPER_VERSION=0.10.0 run _selftest-fn helper_supports_dns_list >/dev/null 2>&1 && echo ok || echo fail)"
+    is "DNS списком: хелпер 0.10.1 принимает" ok "$(OCMAC_STUB_HELPER_VERSION=0.10.1 run _selftest-fn helper_supports_dns_list >/dev/null 2>&1 && echo ok || echo fail)"
     # Зависший «запускается»: openconnect жив, до connect дело не дошло.
     # Раньше супервизор в этом состоянии не делал ничего — бесконечно.
     # Срок задан явно с обеих сторон: в медленном прогоне (песочница brew,

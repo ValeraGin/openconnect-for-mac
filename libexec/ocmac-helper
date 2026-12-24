@@ -28,7 +28,7 @@
 #                        от лишней сессии (не из pidfile) — ничего не делает
 #   route-add <cidr>     маршрут через живой туннель (+ в routes.wanted)
 #   route-del <cidr>     снять свой маршрут (из routes.state), чужой не трогать
-#   dns-apply            stdin: "<зона> <dns> [порт]" — применить зоны, снять свои лишние
+#   dns-apply            stdin: "<зона> <dns>[,<dns>…] [порт]" — применить зоны, снять свои лишние
 #   zone-add <зона> <dns|vpn> [порт]   добавить зону в список и применить
 #   zone-del <зона>      убрать зону из списка и снять
 #   dns-policy <split|all> [search-domain]   отдельная политика DNS шлюза
@@ -55,7 +55,7 @@ PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 export LC_CTYPE="${LC_CTYPE:-UTF-8}"
 umask 022
 
-VERSION="0.10.0"
+VERSION="0.10.1"
 PREFIX="/usr/local"
 LIBDIR="$PREFIX/libexec/ocmac"
 # Манифест доверия — рядом с копией openconnect, в root-овом каталоге.
@@ -549,7 +549,21 @@ clear_state_routes() {
 }
 
 # ------------------------------------------------------------------- DNS ----
-resolver_body() { printf 'nameserver %s\n' "$1"; [ "$2" = 53 ] || printf 'port %s\n' "$2"; }
+resolver_body() { # dns[,dns…] порт
+    printf '%s\n' "$1" | tr ',' '\n' | sed 's/^/nameserver /'
+    [ "$2" = 53 ] || printf 'port %s\n' "$2"
+}
+# Годные адреса из списка через запятую или пробел, не больше трёх: столько
+# читает системный резолвер (MAXNS). Пусто — ни одного.
+dns_list() {
+    local one out="" n=0
+    for one in $(printf '%s' "$1" | tr ',' ' '); do
+        valid_ip "$one" || continue
+        case ",$out," in *",$one,"*) continue ;; esac
+        out="${out:+$out,}$one"; n=$((n+1)); [ "$n" -lt 3 ] || break
+    done
+    printf '%s' "$out"
+}
 manifest_zones() { [ -f "$MANIFEST" ] && cat "$MANIFEST" || true; }
 in_manifest() { manifest_zones | grep -Fxq -- "$1"; }
 
@@ -558,17 +572,18 @@ flush_dns() {
     run killall -HUP mDNSResponder
 }
 
-# stdin: "<зона> <dns> [порт]". Чужие файлы в /etc/resolver не трогаем —
+# stdin: "<зона> <dns>[,<dns>…] [порт]". Чужие файлы в /etc/resolver не трогаем —
 # даже с совпавшим содержимым: «усыновлённый» файл потом удалялся бы как наш.
 apply_zones() {
-    local zone dns port body current new_manifest="" n=0
+    local zone dns port body current given new_manifest="" n=0
     ensure_state_dir
     [ -d "$RESOLVER_DIR" ] || run mkdir -p "$RESOLVER_DIR"
     while read -r zone dns port _; do
         case "${zone:-}" in ''|\#*) continue ;; esac
         port="${port:-53}"
         valid_zone "$zone" || { say "недопустимая зона, пропущена: $zone"; continue; }
-        valid_ip "$dns"    || { say "недопустимый DNS, пропущено: $zone $dns"; continue; }
+        given="$dns"; dns=$(dns_list "$given")
+        [ -n "$dns" ]      || { say "недопустимый DNS, пропущено: $zone $given"; continue; }
         valid_port "$port" || { say "недопустимый порт, пропущено: $zone $dns $port"; continue; }
         if { [ -e "$RESOLVER_DIR/$zone" ] || [ -L "$RESOLVER_DIR/$zone" ]; } && ! in_manifest "$zone"; then
             say "$zone существует и создан не нами — пропускаю"
@@ -775,13 +790,12 @@ cmd_tunnel_start() {
     chmod 644 "$TUNNEL_ENV"
 
     # --reconnect-timeout: сколько openconnect сам пытается восстановить связь
-    # по ТОЙ ЖЕ сессии, не требуя нового входа. Умолчание 300 с здесь вредно:
-    # при смене интерфейса восстановление невозможно в принципе («Can't assign
-    # requested address»), и пять минут ожидания — впустую. Полторы минуты
-    # покрывают обычные провалы связи, а безнадёжный случай супервизор
-    # распознаёт по событию смены интерфейса и не ждёт вовсе.
-    local rto="${OCMAC_RECONNECT_TIMEOUT:-90}"
-    matches "$rto" '^[0-9]{1,5}$' || rto=90
+    # по ТОЙ ЖЕ сессии, не требуя нового входа. Сутки: сессия на шлюзе живёт
+    # дольше обрыва, а выход openconnect стоил бы полного входа. Если шлюз
+    # сессию закрыл, openconnect узнаёт это при первой же попытке и выходит
+    # сразу. Зависший случай ловит супервизор: он считает время без сна.
+    local rto="${OCMAC_RECONNECT_TIMEOUT:-86400}"
+    matches "$rto" '^[0-9]{1,5}$' || rto=86400
     local -a cmd=("$oc" --cookie-on-stdin --servercert "$hash" -u "$user"
                   --script "$script" --pid-file "$PIDFILE" -b --os=mac-intel --timestamp
                   --reconnect-timeout="$rto")
@@ -1032,7 +1046,9 @@ apply_wanted_zones() {
     [ -s "$ZONES_WANTED" ] || { clear_zones; return 0; }
     # Без tunnel.env (туннель ещё не поднимался) sed падает, и под pipefail
     # zone-add/zone-del молча выходили с кодом 1 — отсюда || true.
-    local vpndns; vpndns=$(sed -n 's/^DNS=//p' "$TUNNEL_ENV" 2>/dev/null | head -1 || true); vpndns="${vpndns%% *}"
+    local vpndns; vpndns=$(sed -n 's/^DNS=//p' "$TUNNEL_ENV" 2>/dev/null | head -1 || true)
+    # Все резолверы шлюза, а не первый: откажет он — имена найдёт второй.
+    vpndns=$(dns_list "$vpndns")
     [ -n "$vpndns" ] || say "шлюз не прислал DNS — зоны со значением vpn пропущены"
     awk -v d="$vpndns" '$2=="vpn" { if (d=="") next; $2=d } {print}' "$ZONES_WANTED" | apply_zones
 }

@@ -663,6 +663,12 @@ helper_supports_dns_policy() {
     v=$("$h" version 2>/dev/null | awk '{print $2}')
     printf '%s\n' "$v" | awk -F. 'NF == 3 && /^[0-9]+[.][0-9]+[.][0-9]+$/ {exit !($1>0 || $2>=10)} NF != 3 || !/^[0-9]+[.][0-9]+[.][0-9]+$/ {exit 1}'
 }
+helper_supports_dns_list() {
+    local h v
+    h=${OCMAC_SELFTEST_HELPER:-$(helper_path)} || return 1
+    v=$("$h" version 2>/dev/null | awk '{print $2}')
+    printf '%s\n' "$v" | awk -F. 'NF == 3 && /^[0-9]+[.][0-9]+[.][0-9]+$/ {exit !($1>0 || $2>10 || ($2==10 && $3>=1))} NF != 3 || !/^[0-9]+[.][0-9]+[.][0-9]+$/ {exit 1}'
+}
 require_dns_policy_helper() {
     if [ "${P_DNS_MODE:-split}" = all ] || [ -n "${P_DNS_SEARCH:-}" ]; then
         helper_supports_dns_policy || die "DNS policy requires ocmac-helper 0.10.0 or newer: sudo ocmac install"
@@ -996,17 +1002,6 @@ tunnel_pid() {
 tunnel_alive() {
     local p; p=$(tunnel_pid); [ -n "$p" ] || return 1
     case "$(ps -p "$p" -o comm= 2>/dev/null)" in *openconnect) return 0 ;; *) return 1 ;; esac
-}
-# Сколько секунд живёт openconnect текущей сессии (прокси или туннель);
-# пусто — не знаем. Время запуска — из ps: переживает перезапуск супервизора.
-session_age() {
-    local p ls t
-    if proxy_alive; then p=$(proxy_pid); else p=$(tunnel_pid); fi
-    [ -n "$p" ] || return 0
-    ls=$(LC_ALL=C ps -p "$p" -o lstart= 2>/dev/null | awk '{$1=$1; print}')
-    [ -n "$ls" ] || return 0
-    t=$(LC_ALL=C date -j -f '%a %b %d %T %Y' "$ls" '+%s' 2>/dev/null) || return 0
-    printf '%s\n' $(( $(date +%s) - t ))
 }
 # Сети, чей маршрут идёт не через utun туннеля: «сеть→интерфейс» через
 # пробел. 21.09 tunnel.env говорил utun5, а маршруты шли через utun6 лишней
@@ -2662,7 +2657,9 @@ cmd_dns_status() {
 cmd_dns_apply() {
     load_current_profile
     local zones; zones=$(active_zones); [ -n "$zones" ] || die "в $ZONES_CONF нет ни одной активной зоны"
-    local vpndns; vpndns=$(env_get DNS); vpndns="${vpndns%% *}"
+    # Старый хелпер списка через запятую не знает и зону бы снял — ему один адрес.
+    local vpndns; vpndns=$(env_get DNS)
+    if helper_supports_dns_list; then vpndns=$(printf '%s' "$vpndns" | tr ' ' ','); else vpndns="${vpndns%% *}"; fi
     zones=$(printf '%s\n' "$zones" | awk -v d="$vpndns" '$2=="vpn" { if (d=="") { print "zone " $1 " ждёт DNS от шлюза — туннель не поднят" > "/dev/stderr"; next } $2=d } {print}')
     [ -n "$zones" ] || die "все зоны ждут DNS от шлюза (vpn), а туннель не поднят"
     info "Применяю зоны из $ZONES_CONF"
@@ -3202,8 +3199,20 @@ cmd_cleanup() { proxy_cleanup; socks_cleanup; priv cleanup; }
 
 # ------------------------------------------------------------ supervise ----
 # Цикл: держать туннель профиля из $DESIRED. Опрос раз в 5 с.
-wake_ts() { sysctl -n kern.waketime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p'; }
-primary_iface() { scutil <<< 'show State:/Network/Global/IPv4' 2>/dev/null | awk '/PrimaryInterface/{print $3}'; }
+# «{ sec = 1798004269, usec = 901186 } …»: якорь обязателен, иначе жадное
+# совпадение берёт usec, и время пробуждения в журнале получается случайным.
+wake_sec() { sed -n 's/^{ sec = \([0-9]*\),.*/\1/p'; }
+wake_ts() { sysctl -n kern.waketime 2>/dev/null | wake_sec; }
+# Часы супервизора. OCMAC_SELFTEST_CLOCK — файл со временем каждого круга.
+sup_now() {
+    local f="${OCMAC_SELFTEST_CLOCK:-}" t
+    if [ -z "$f" ] || [ ! -s "$f" ]; then date +%s; return 0; fi
+    t=$(head -1 "$f"); sed 1d "$f" > "$f.tmp"; mv "$f.tmp" "$f"; printf '%s\n' "$t"
+}
+primary_iface() {
+    [ -z "${OCMAC_SELFTEST_IFACE:-}" ] || { printf '%s\n' "$OCMAC_SELFTEST_IFACE"; return 0; }
+    scutil <<< 'show State:/Network/Global/IPv4' 2>/dev/null | awk '/PrimaryInterface/{print $3}'
+}
 # 0 = туннель отвечает (или спросить нечего — тогда критерий только процесс).
 # Важно: спрашивать резолвер шлюза можно ТОЛЬКО если до него есть маршрут
 # через туннель. Иначе проба честно проваливается на здоровом туннеле —
@@ -3247,7 +3256,8 @@ cmd_supervise() {
     # Сколько ждать, пока openconnect восстановит связь сам. Убивать его
     # раньше — значит менять целую сессию (новый SAML и одноразовый код) там,
     # где хватило бы нескольких секунд терпения.
-    local reconnect_grace="${OCMAC_RECONNECT_GRACE:-100}"
+    # Считается только время, когда Мак не спал и сеть была: часы сна — не обрыв.
+    local reconnect_grace="${OCMAC_RECONNECT_GRACE:-300}"
     # Предохранитель от шторма: полный вход тратит одноразовый код, а несколько
     # неверных подряд блокируют учётную запись. Больше этого числа входов за
     # час супервизор не делает — ждёт человека.
@@ -3265,7 +3275,12 @@ cmd_supervise() {
     local probe_bad_since=0 last_probe_log=0 no_net=0 last_miss="" last_miss_log=0
     # Сколько openconnect может висеть в «запускается»: дольше — завис
     # (шлюз не ответил на CONNECT, vpnc-скрипт не дошёл до connect).
+    # Срок — сколько состояние «запускается» видим мы, а не возраст процесса:
+    # при каждом восстановлении связи хелпер на секунды ставит STATE=applying,
+    # и по возрасту супервизор гасил живые сессии, работавшие часами.
     local starting_limit="${OCMAC_STARTING_LIMIT:-90}"
+    # tick — прожитое без сна с прошлого круга; круг длиннее 20 с — это сон.
+    local last_now=0 tick=0 lost_secs=0 starting_secs=0 last_nudge=0 nudge_soon=0
     last_wake=$(wake_ts); last_iface=$(primary_iface)
     [ -n "$last_iface" ] || no_net=1
 
@@ -3289,7 +3304,10 @@ cmd_supervise() {
         manual) log "автоподключение: вручную — сам входить не буду" ;;
     esac
     while :; do
-        n=$((n+1)); now=$(date +%s)
+        n=$((n+1)); now=$(sup_now)
+        tick=0; [ "$last_now" = 0 ] || tick=$((now - last_now)); last_now=$now
+        [ "$tick" -ge 0 ] || tick=0
+        [ "$tick" -le 20 ] || tick=20
         if [ "$(stat -f %m "$SELF" 2>/dev/null || echo 0)" != "$self_mtime" ]; then
             log "скрипт изменился — перезапускаю себя (exec)"
             trap - INT TERM EXIT
@@ -3312,6 +3330,9 @@ cmd_supervise() {
         wake=$(wake_ts); iface=$(primary_iface)
         if [ "$wake" != "$last_wake" ]; then
             log "событие: пробуждение ($(date -r "$wake" '+%H:%M:%S' 2>/dev/null))"; last_wake="$wake"; next_try=0; backoff=5
+            # После сна срок ожидания начинается заново, а openconnect, если
+            # связи нет, надо разбудить: он может досыпать паузу между попытками.
+            lost_secs=0; starting_secs=0; nudge_soon=1
             [ "$DRY_RUN" = 1 ] || sleep 3   # сети нужно время после сна
         fi
         if [ -z "$iface" ]; then
@@ -3322,7 +3343,7 @@ cmd_supervise() {
         elif [ "$no_net" = 1 ] || [ "$iface" != "$last_iface" ]; then
             if [ "$iface" = "$last_iface" ]; then
                 log "событие: сеть вернулась тем же интерфейсом ($iface) — продолжаю"
-                probe_bad_since=0; next_try=0; backoff=5
+                probe_bad_since=0; next_try=0; backoff=5; nudge_soon=1
             elif [ -z "$last_iface" ]; then
                 log "событие: сеть появилась ($iface)"
                 next_try=0; backoff=5
@@ -3356,7 +3377,9 @@ cmd_supervise() {
         # Отсчёт потери связи имеет смысл только в connected. Иначе после
         # паузы или чужого переподключения первая же неудачная проба увидит
         # «ждём три часа» и мгновенно порвёт живую сессию.
-        [ "$st" = connected ] || { probe_bad_since=0; rm -f "$LINK_LOST" 2>/dev/null || true; }
+        [ "$st" = connected ] || { probe_bad_since=0; lost_secs=0; rm -f "$LINK_LOST" 2>/dev/null || true; }
+
+        if [ "$st" = starting ]; then starting_secs=$((starting_secs + tick)); else starting_secs=0; fi
 
         # Системный SOCKS смотрит в порт прокси. Прокси нет — ждём вход, пауза
         # между попытками, упёрлись в лимит входов — снять его, а не держать
@@ -3368,7 +3391,7 @@ cmd_supervise() {
                 # Без сети ни проба, ни вход смысла не имеют: проба провалится
                 # на здоровой сессии, вход сожжёт попытку. Меню покажет
                 # «связь пропала», пока сеть не вернётся.
-                probe_bad_since=0
+                probe_bad_since=0; lost_secs=0; starting_secs=0
                 if [ "$st" = connected ] && [ ! -f "$LINK_LOST" ]; then printf '%s\n' "$now" > "$LINK_LOST"; fi
             elif [ "$st" = paused ]; then
                 # На паузе DNS шлюза недостижим по определению — проверять
@@ -3395,7 +3418,7 @@ cmd_supervise() {
                 fi
             elif [ "$st" = connected ]; then
                 if tunnel_probe; then
-                    backoff=5
+                    backoff=5; lost_secs=0; nudge_soon=0
                     # маршруты могли слететь при пересоздании utun
                     local dev miss; dev=$(env_get TUNDEV); miss=""
                     while read -r net; do [ -n "$net" ] && [ "$(route_via "$net")" != "$dev" ] && miss="$miss $net"; done <<< "$(active_networks)"
@@ -3421,8 +3444,20 @@ cmd_supervise() {
                     # одноразового кода и новой сессии на шлюзе.
                     # Отметку видит меню: пока она стоит, показывается не
                     # «подключено», а «связь пропала, идёт восстановление».
-                    [ "$probe_bad_since" = 0 ] && { probe_bad_since=$now; last_probe_log=0; printf '%s\n' "$now" > "$LINK_LOST"; }
-                    local waited=$((now - probe_bad_since))
+                    if [ "$probe_bad_since" = 0 ]; then
+                        probe_bad_since=$now; last_probe_log=0; lost_secs=0; printf '%s\n' "$now" > "$LINK_LOST"
+                    else
+                        lost_secs=$((lost_secs + tick))
+                    fi
+                    local waited=$lost_secs
+                    # Паузы openconnect между попытками растут до 100 с. SIGUSR2
+                    # прерывает паузу и пробует ту же сессию сразу. Не чаще раза
+                    # в минуту: сигнал обрывает и уже идущую попытку.
+                    if { [ "$nudge_soon" = 1 ] || [ "$waited" -ge 30 ]; } && [ "$waited" -lt "$reconnect_grace" ] && [ $((now - last_nudge)) -ge 60 ]; then
+                        log "связи нет — прошу openconnect попробовать ту же сессию сейчас"
+                        priv reconnect-now >>"$SUP_LOG" 2>&1 || true
+                        last_nudge=$now; nudge_soon=0
+                    fi
                     if [ $((now - last_probe_log)) -ge 20 ]; then
                         log "связи нет $waited с — жду, openconnect восстанавливает сессию сам (до $reconnect_grace с)"
                         last_probe_log=$now
@@ -3431,7 +3466,7 @@ cmd_supervise() {
                         log "за $waited с сессия не восстановилась — закрываю и захожу заново"
                         notify "ocmac: связь потеряна" "Сессия не восстановилась за $waited с, подключаюсь заново" problems
                         priv tunnel-stop || true
-                        probe_bad_since=0; rm -f "$LINK_LOST" 2>/dev/null || true
+                        probe_bad_since=0; lost_secs=0; rm -f "$LINK_LOST" 2>/dev/null || true
                         # Этот путь тоже наращивает задержку: раньше он её
                         # сбрасывал, и при стабильно неудачной пробе получался
                         # полный вход каждые сто секунд без конца.
@@ -3441,10 +3476,10 @@ cmd_supervise() {
             elif [ "$st" = starting ]; then
                 # Раньше здесь не делалось ничего: повисший openconnect
                 # держал «подключается» бесконечно, и автопопыток не было.
-                local age; age=$(session_age)
-                if [ -n "$age" ] && [ "$age" -ge "$starting_limit" ]; then
-                    log "openconnect запускается уже $age с — завис, останавливаю; следующая попытка через $backoff с"
+                if [ "$starting_secs" -ge "$starting_limit" ]; then
+                    log "openconnect запускается уже $starting_secs с — завис, останавливаю; следующая попытка через $backoff с"
                     session_stop >>"$SUP_LOG" 2>&1 || true
+                    starting_secs=0
                     next_try=$((now + backoff)); backoff=$((backoff * 2)); [ $backoff -gt 300 ] && backoff=300
                 fi
             elif is_paused; then
@@ -4334,7 +4369,7 @@ case "${1:-}" in
             install_csd_steps) install_csd_steps "${2:-}" ;;
             csd_system_status) load_profile "${2:-}"; csd_system_status "${3:-}" ;;
             cli_language) cli_lang_select "${2:-}" "${3:-}" ;;
-            helper_supports_upstream) helper_supports_upstream ;;
+            helper_supports_upstream|helper_supports_dns_list|wake_sec) "$1" ;;
             socks_apply|socks_clear_all|proxy_stop|proxy_cleanup) "$1" ;;
             app_sync_copy) app_sync_copy "${2:-}" ;;
             app_legacy_alias) app_legacy_alias "${2:-}" "${3:-}" ;;

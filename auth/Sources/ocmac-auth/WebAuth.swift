@@ -269,7 +269,7 @@ final class WebAuth: NSObject, WKNavigationDelegate, NSWindowDelegate, WKUIDeleg
             self?.checkCookies()
         }
         timeoutTimer = Timer.scheduledTimer(withTimeInterval: opts.timeout, repeats: false) { [weak self] _ in
-            self?.finish(.failure(.timeout))
+            self?.timedOut()
         }
         if opts.autofill && !opts.rules.isEmpty {
             fillTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -400,6 +400,29 @@ final class WebAuth: NSObject, WKNavigationDelegate, NSWindowDelegate, WKUIDeleg
     var teachOutcome: TeachRecorder? {
         guard let r = recorder, r.enabled, shownToHuman, !r.steps.isEmpty else { return nil }
         return r
+    }
+
+    /// Срок вышел. Молча и страница пуста — портал не ответил: это сеть, а не
+    /// истёкшая сессия. Раньше такой срок значил «нужен вход», и супервизор
+    /// прекращал попытки до прихода человека.
+    private func timedOut() {
+        guard !finished else { return }
+        guard opts.noWindow else { finish(.failure(.timeout)); return }
+        var decided = false
+        let decide = { [weak self] (blank: Bool) in
+            guard !decided else { return }
+            decided = true
+            self?.finish(.failure(Self.silentTimeout(blankPage: blank)))
+        }
+        webView.evaluateJavaScript(Self.pageSummaryScript, in: nil, in: Self.world) { res in
+            if case .success(let v) = res { decide(Self.pageIsBlank(v)) } else { decide(true) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { decide(true) }
+    }
+
+    static func pageIsBlank(_ v: Any?) -> Bool { pageSummaryLine(v, login: nil) == "пусто" }
+    static func silentTimeout(blankPage: Bool) -> WebAuthError {
+        blankPage ? .network("страница входа не загрузилась") : .timeout
     }
 
     private func finish(_ r: Result<String, WebAuthError>) {
