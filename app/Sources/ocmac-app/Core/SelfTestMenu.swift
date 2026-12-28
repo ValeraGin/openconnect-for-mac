@@ -31,6 +31,13 @@ extension SelfTest {
         let emptyFiles = build(fileStatus)
         check("menu removes deleted profile rows", !titles(emptyFiles).contains { $0.hasPrefix(deleted) })
 
+        // Повторное открытие из Apps или Finder: macOS переводит приложение в
+        // .regular ещё до вызова делегата. Повторяем это и ждём возврата.
+        NSApp.setActivationPolicy(.regular)
+        _ = AppDelegate().applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        check("повторное открытие не оставляет значок в Dock", NSApp.activationPolicy() == .accessory,
+              "policy=\(NSApp.activationPolicy().rawValue)")
+
         let connected = build(Fixture.status(.connected))
         let t = titles(connected)
         check("меню: «Отключить VPN» первым пунктом", t.first == L0("Отключить VPN"), t.prefix(3).joined(separator: " | "))
