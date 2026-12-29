@@ -20,11 +20,15 @@ VERSION="0.27.0"
 # переживает brew upgrade, его кладём в plist). SELF — реальный файл после
 # симлинков (Cellar), рядом с ним лежат libexec/ocmac-helper и ocmac-auth.
 SELF_ENTRY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-SELF="$SELF_ENTRY"
-while [ -L "$SELF" ]; do
-    _t=$(readlink "$SELF"); case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
-done
-SELF="$(cd "$(dirname "$SELF")" && pwd)/$(basename "$SELF")"
+real_file() { # путь → настоящий файл после симлинков, и файла, и каталогов
+    local f="$1" t d
+    while [ -L "$f" ]; do
+        t=$(readlink "$f"); case "$t" in /*) f="$t" ;; *) f="$(dirname "$f")/$t" ;; esac
+    done
+    d=$(cd "$(dirname "$f")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s\n' "$d" "$(basename "$f")"
+}
+SELF="$(real_file "$SELF_ENTRY")"
 SELF_DIR="$(dirname "$SELF")"
 
 CONFIG_DIR="${OCMAC_CONFIG_DIR:-$HOME/.config/ocmac}"
@@ -3248,7 +3252,9 @@ cmd_supervise() {
     # продолжает работать по СТАРОМУ коду. Один раз это уже стоило цикла
     # неверных TOTP и 401. Поэтому следим за своим файлом
     # и перезапускаемся через exec — pid сохраняется, pidfile остаётся верным.
-    local self_mtime; self_mtime=$(stat -f %m "$SELF" 2>/dev/null || echo 0)
+    # Сверяем и путь: после brew upgrade новая версия лежит в другом каталоге,
+    # а прежний файл не меняется, и супервизор оставался на старом коде.
+    local self_mtime entry_file entry_mtime; self_mtime=$(stat -f %m "$SELF" 2>/dev/null || echo 0)
     # Перезапуск идёт через exec: pid и время старта процесса не меняются,
     # поэтому по ним нельзя понять, свежий ли внутри код. Записываем версию явно.
     printf '%s\n' "$self_mtime" > "$SUP_CODE"
@@ -3308,14 +3314,19 @@ cmd_supervise() {
         tick=0; [ "$last_now" = 0 ] || tick=$((now - last_now)); last_now=$now
         [ "$tick" -ge 0 ] || tick=0
         [ "$tick" -le 20 ] || tick=20
-        if [ "$(stat -f %m "$SELF" 2>/dev/null || echo 0)" != "$self_mtime" ]; then
-            log "скрипт изменился — перезапускаю себя (exec)"
+        entry_file=$(real_file "$SELF_ENTRY" || true); entry_mtime=$(stat -f %m "$entry_file" 2>/dev/null || echo 0)
+        # Посреди обновления ссылки может не быть, а файл — быть недописан:
+        # тогда работаем дальше на том, что в памяти, и смотрим в следующий круг.
+        if { [ "$entry_file" != "$SELF" ] || [ "$entry_mtime" != "$self_mtime" ]; } \
+            && [ -s "$entry_file" ] && [ -x "$entry_file" ] && /bin/bash -n "$entry_file" 2>/dev/null; then
+            log "скрипт изменился — перезапускаю себя (exec): $entry_file"
             trap - INT TERM EXIT
             # --dry-run main снял с аргументов — вернуть явно: иначе после
             # правки файла супервизор «для опыта» становился настоящим.
             local -a again=(supervise)
             [ "$DRY_RUN" = 1 ] && again+=(--dry-run)
-            exec "$SELF" "${again[@]}" "$@"
+            # Через SELF_ENTRY: иначе следующее обновление снова не заметим.
+            exec "$SELF_ENTRY" "${again[@]}" "$@"
         fi
         desired=$(cat "$DESIRED" 2>/dev/null || true)
         st=$(tunnel_state)
@@ -3655,15 +3666,16 @@ cmd_install() {
         steps+=("printf '%%admin ALL=(root) NOPASSWD: $HELPER_INSTALLED\\n' > /etc/sudoers.d/ocmac && chmod 440 /etc/sudoers.d/ocmac && visudo -cf /etc/sudoers.d/ocmac")
         steps+=("install -d -o $me -m 755 $home/Library/LaunchAgents $home/Library/Logs/ocmac")
         steps+=("write-plist $home/Library/LaunchAgents/$AGENT_LABEL.plist")
-        # Загруженный агент не трогаем: супервизор подхватывает новый код сам
-        # (следит за mtime), а bootout убил бы живой туннель вместе с задачей.
+        # Загруженный агент перезапускаем: супервизор до 0.27.0 включительно не
+        # видит новой версии в другом каталоге Cellar. Туннель это переживает:
+        # openconnect хелпер запускает в своей сессии (setsid).
         # Холостой прогон без root не зовёт sudo: он и так от имени того же
         # пользователя.
         local loaded=0
         if [ "$is_root" = 1 ]; then sudo -u "$me" launchctl print "gui/$uid/$AGENT_LABEL" >/dev/null 2>&1 && loaded=1
         else launchctl print "gui/$uid/$AGENT_LABEL" >/dev/null 2>&1 && loaded=1; fi
         if [ "$loaded" = 1 ]; then
-            steps+=("echo '  агент уже загружен — не перезапускаю (супервизор подхватит код сам); принудительно: ocmac supervisor restart'")
+            steps+=("sudo -u $me launchctl kickstart -k gui/$uid/$AGENT_LABEL")
         else
             steps+=("sudo -u $me launchctl bootstrap gui/$uid $home/Library/LaunchAgents/$AGENT_LABEL.plist")
         fi

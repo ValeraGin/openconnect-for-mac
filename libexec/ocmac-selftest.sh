@@ -979,6 +979,26 @@ STUB
     hru=$(OCMAC_LANG=ru run --help)
     has "язык: OCMAC_LANG главнее настройки" "OpenConnect для macOS" "$hru"
 
+    # Обновление через Homebrew: ссылка opt переезжает на новый каталог, а файл
+    # старой версии не меняется. Первый круг — старая версия, во время паузы
+    # ссылка пропадает, затем указывает на битый файл, затем на новую версию.
+    local kegs="$tmp/kegs" swap_pid
+    mkdir -p "$kegs/1/bin" "$kegs/2/bin" "$kegs/3/bin"
+    cp -p "$SELF" "$kegs/1/bin/ocmac"; cp -p "$SELF" "$kegs/2/bin/ocmac"
+    printf 'if [\n' > "$kegs/3/bin/ocmac"; chmod +x "$kegs/3/bin/ocmac"
+    ln -s 1 "$kegs/opt"; : > "$tmp/logs/supervisor.log"
+    SELF="$kegs/opt/bin/ocmac" run supervise --dry-run --iterations=4 >/dev/null &
+    swap_pid=$!
+    sleep 2; rm "$kegs/opt"; sleep 5; ln -s 3 "$kegs/opt"; sleep 5
+    is "обновление: ссылки нет или файл битый — супервизор на месте" 1 "$(grep -c 'супервизор запущен' "$tmp/logs/supervisor.log" || true)"
+    rm "$kegs/opt"; ln -s 2 "$kegs/opt"; sleep 6
+    out=$(cat "$tmp/logs/supervisor.log")
+    has "обновление: супервизор перешёл на новую версию" "перезапускаю себя (exec): $(cd "$kegs/2/bin" && pwd -P)/ocmac" "$out"
+    is "обновление: переход один и без смены процесса" "2 1" \
+        "$(grep 'супервизор запущен' "$tmp/logs/supervisor.log" | grep -oE 'pid [0-9]+' | sort | uniq -c | awk '{n++; c=$1} END {print c, n}')"
+    # Ждём настоящего выхода: TERM bash обработает только после своей паузы.
+    kill "$(cat "$tmp/state/supervisor.pid" 2>/dev/null)" 2>/dev/null || true; wait "$swap_pid" 2>/dev/null || true
+
     # Подключение в процессе: живой процесс — да, мёртвый — нет и отметка
     # убрана, мусор — нет. И супервизор при отметке не вмешивается.
     sleep 30 & sp=$!
