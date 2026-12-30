@@ -538,6 +538,37 @@ H_ suspend
 check DNS "pause clears default DNS" all rc0 '[ ! -f "$ST/dns-policy.state" ]' 'has "remove State:/Network"'
 H_ resume
 check DNS "resume restores selected DNS" all rc0 'fline "$ST/dns-policy.state" "all search.test"' 'has "d.add ServerAddresses * 10.0.0.99"'
+# ------------------------------------------------------------------ 21 ----
+# Обрыв связи: зоны с резолвером в туннеле снимаются, прочие и маршруты — нет.
+hold_setup() {
+    fresh; A=$(fake_oc "$ST/openconnect.pid"); BG="$BG $A"; sleep 0.3
+    echo "$A" > "$ST/openconnect.pid"; stamp "$A"
+    printf 'STATE=connected\nTUNDEV=utun9\nDNS=10.0.0.53 10.0.0.54\n' > "$ST/tunnel.env"
+    printf 'corp.test vpn 53\nlab.test 10.0.0.9 53\npub.test 192.0.2.8 53\n' > "$ST/zones.wanted"
+    printf 'corp.test\nlab.test\npub.test\n' > "$ST/zones.state"
+    echo "10.0.0.0/8 utun9" > "$ST/routes.state"
+    local ip; for ip in 10.0.0.53 10.0.0.54 10.0.0.9; do printf '   route to: %s\n  interface: utun9\n' "$ip" > "$SD/route-host-$ip"; done
+}
+hold_setup; H_ zones-hold
+check 21 "обрыв: зоны через туннель сняты, публичный резолвер остался" \
+    all rc0 'has "зона снята: corp.test"' 'has "зона снята: lab.test"' 'fline "$ST/zones.state" pub.test' 'fnoline "$ST/zones.state" corp.test' '[ -f "$ST/zones.held" ]'
+check 21 "обрыв: маршруты и список зон не тронуты" \
+    all 'fline "$ST/routes.state" "10.0.0.0/8 utun9"' 'fline "$ST/zones.wanted" "corp.test vpn 53"' 'hasnt "route -n delete"'
+H_ zone-add new.test vpn
+check 21 "обрыв: новая зона ждёт в списке" all rc0 'fline "$ST/zones.wanted" "new.test vpn 53"' 'fnoline "$ST/zones.state" new.test'
+H_ zones-release
+check 21 "связь есть: возвращены все зоны" all rc0 'fline "$ST/zones.state" corp.test' 'fline "$ST/zones.state" lab.test' 'fline "$ST/zones.state" new.test' '[ ! -f "$ST/zones.held" ]'
+hold_setup; H_ zones-hold; echo $$ > "$ST/openconnect.pid"; rm -f "$ST/openconnect.started"
+Henv reason=reconnect TUNDEV=utun9 INTERNAL_IP4_ADDRESS=10.9.0.2 INTERNAL_IP4_DNS=10.0.0.53 "$H" --dry-run vpnc
+check 21 "реконнект сам возвращает зоны" all rc0 'fline "$ST/zones.state" corp.test' '[ ! -f "$ST/zones.held" ]'
+hold_setup; echo "split corp.test" > "$ST/dns-policy.state"; echo "split corp.test" > "$ST/dns-policy.wanted"; H_ zones-hold
+check 21 "обрыв: поисковый суффикс шлюза тоже снят" all rc0 'has "remove State:/Network/Service"' '[ -f "$ST/dns-policy.state" ]'
+H_ zones-release
+check 21 "связь есть: поисковый суффикс возвращён" all rc0 'has "SupplementalMatchDomains * corp.test"'
+hold_setup; echo "all " > "$ST/dns-policy.state"; H_ zones-hold
+check 21 "«весь DNS через VPN» не обходится" all rc0 'fline "$ST/zones.state" corp.test' '[ ! -f "$ST/zones.held" ]' 'hasnt "remove State:"'
+hold_setup; : > "$ST/zones.held"; H_ tunnel-stop
+check 21 "отключение убирает отметку" '[' ! -f "$ST/zones.held" ']'
 fresh
 Hin $'cookie=x\ndns-policy all search.test\n' tunnel-start vpn.example.com "$HASH" split user
 check DNS "spec persists policy separately from traffic mode" all rc0 'fline "$ST/dns-policy.wanted" "all search.test"'

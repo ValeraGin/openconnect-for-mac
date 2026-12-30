@@ -406,3 +406,5 @@ UpstreamProxy: нужен ocmac-helper 0.8.3 или новее — sudo ocmac in
 CSD: обновите системную часть: sudo ocmac install	CSD: update the system components: sudo ocmac install
 Укажите URL рабочего ресурса с http:// или https://	Enter the work resource URL starting with http:// or https://
 автозапуск не включился — повторите: ocmac app autostart on	launch at login was not enabled — retry: ocmac app autostart on
+сняты на время обрыва связи — вернутся сами	removed while the link is down — they come back by themselves
+Зоны DNS	DNS zones

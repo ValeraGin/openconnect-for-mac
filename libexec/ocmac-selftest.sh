@@ -531,15 +531,23 @@ STUB
         run supervise --dry-run --iterations=3 >/dev/null || true
     has "супервизор: проба не прошла — обрыв замечен" "связи нет 0 с" "$(cat "$tmp/logs/supervisor.log")"
     hasnt "супервизор: сон не считается обрывом — сессия цела" "tunnel-stop" "$(cat "$tmp/var/helper.log")"
+    hasnt "супервизор: короткий обрыв — зоны DNS на месте" "zones-hold" "$(cat "$tmp/var/helper.log")"
     printf '1000000\n1000015\n1000030\n' > "$tmp/clock"; : > "$tmp/var/helper.log"
-    OCMAC_SELFTEST_IFACE=en0 OCMAC_SELFTEST_CLOCK="$tmp/clock" OCMAC_RECONNECT_GRACE=100 OCMAC_SELFTEST_ROUTE="$tmp/route" OCMAC_ACCESS_EVERY=99999999999 \
+    OCMAC_STUB_HELPER_VERSION=0.10.2 OCMAC_SELFTEST_IFACE=en0 OCMAC_SELFTEST_CLOCK="$tmp/clock" OCMAC_RECONNECT_GRACE=100 OCMAC_SELFTEST_ROUTE="$tmp/route" OCMAC_ACCESS_EVERY=99999999999 \
         run supervise --dry-run --iterations=3 >/dev/null || true
     is "супервизор: связи нет 30 с — один толчок по той же сессии" 1 "$(grep -c 'reconnect-now' "$tmp/var/helper.log" || true)"
+    is "супервизор: 30 с без связи — сначала снять зоны, потом толчок" "zones-hold reconnect-now" \
+        "$(grep -oE 'zones-hold|reconnect-now' "$tmp/var/helper.log" | tr '\n' ' ' | sed 's/ $//')"
     printf '1000000\n1000015\n1000030\n' > "$tmp/clock"; : > "$tmp/var/helper.log"
     OCMAC_SELFTEST_IFACE=en0 OCMAC_SELFTEST_CLOCK="$tmp/clock" OCMAC_RECONNECT_GRACE=25 OCMAC_SELFTEST_ROUTE="$tmp/route" OCMAC_ACCESS_EVERY=99999999999 \
         run supervise --dry-run --iterations=3 >/dev/null || true
     has "супервизор: срок без сна вышел — сессия закрывается" "tunnel-stop" "$(cat "$tmp/var/helper.log")"
-    rm -f "$tmp/clock" "$tmp/state/link-lost"
+    hasnt "супервизор: хелпер 0.8.3 снимать зоны не умеет — не просим" "zones-hold" "$(cat "$tmp/var/helper.log")"
+    # Резолвера в tunnel.env нет — проба считается удачной.
+    printf 'STATE=connected\nTUNDEV=utun9\n' > "$tmp/var/tunnel.env"; : > "$tmp/var/zones.held"; : > "$tmp/var/helper.log"
+    OCMAC_SELFTEST_IFACE=en0 OCMAC_SELFTEST_ROUTE="$tmp/route" OCMAC_ACCESS_EVERY=99999999999 run supervise --dry-run --iterations=1 >/dev/null || true
+    has "супервизор: связь есть — зоны DNS возвращаются" "zones-release" "$(cat "$tmp/var/helper.log")"
+    rm -f "$tmp/clock" "$tmp/state/link-lost" "$tmp/var/zones.held"
     is "пробуждение: берутся секунды, а не микросекунды" 1798004269 \
         "$(printf '{ sec = 1798004269, usec = 901186 } Wed Dec 23 08:37:49 2026\n' | run _selftest-fn wake_sec || true)"
     is "DNS списком: хелпер 0.10.0 его не знает" fail "$(OCMAC_STUB_HELPER_VERSION=0.10.0 run _selftest-fn helper_supports_dns_list >/dev/null 2>&1 && echo ok || echo fail)"

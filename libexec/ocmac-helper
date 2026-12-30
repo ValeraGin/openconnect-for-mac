@@ -31,6 +31,8 @@
 #   dns-apply            stdin: "<зона> <dns>[,<dns>…] [порт]" — применить зоны, снять свои лишние
 #   zone-add <зона> <dns|vpn> [порт]   добавить зону в список и применить
 #   zone-del <зона>      убрать зону из списка и снять
+#   zones-hold           связи нет: снять зоны, чей DNS идёт в туннель; маршруты на месте
+#   zones-release        связь вернулась: поставить зоны из zones.wanted обратно
 #   dns-policy <split|all> [search-domain]   отдельная политика DNS шлюза
 #   dns-clear            снять только свои зоны и политику DNS
 #   socks-set <сервис> <порт>   системный SOCKS 127.0.0.1:<порт> на сетевом сервисе
@@ -55,7 +57,7 @@ PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 export LC_CTYPE="${LC_CTYPE:-UTF-8}"
 umask 022
 
-VERSION="0.10.1"
+VERSION="0.10.2"
 PREFIX="/usr/local"
 LIBDIR="$PREFIX/libexec/ocmac"
 # Манифест доверия — рядом с копией openconnect, в root-овом каталоге.
@@ -113,6 +115,7 @@ ROUTES_STATE="$STATE_DIR/routes.state"     # что реально добави�
 ZONES_WANTED="$STATE_DIR/zones.wanted"     # "<зона> <dns|vpn> <порт>"
 GW_ROUTE="$STATE_DIR/gateway.route"        # host-route до шлюза, чтобы снять при disconnect
 PAUSED="$STATE_DIR/paused"                 # «как будто выключен»: туннель жив, маршрутов и зон нет
+ZONES_HELD="$STATE_DIR/zones.held"         # связи нет: зоны через туннель временно сняты
 SOCKS_STATE="$STATE_DIR/socks.state"       # системный SOCKS, который поставили мы: "<сервис>\t<порт>"
 LOG="$STATE_DIR/openconnect.log"
 LOCK="$STATE_DIR/lock"                     # каталог-замок: внутри pid владельца
@@ -779,7 +782,7 @@ cmd_tunnel_start() {
     printf '%s' "$nets"  > "$ROUTES_WANTED"
     printf '%s' "$zones" > "$ZONES_WANTED"
     printf '%s %s\n' "$dns_mode" "$dns_suffix" > "$DNS_POLICY"
-    rm -f "$ROUTES_STATE" "$GW_ROUTE"
+    rm -f "$ROUTES_STATE" "$GW_ROUTE" "$ZONES_HELD"
 
     local oc; oc=$(verify_trust)
     local script; script="$(self_path) vpnc"
@@ -871,7 +874,7 @@ cmd_tunnel_stop() {
         # Мог умереть сам — убрать хвосты.
         vpnc_disconnect
     fi
-    rm -f "$PIDFILE" "$STARTED" "$ROUTES_WANTED" "$ZONES_WANTED" "$PAUSED" 2>/dev/null || true
+    rm -f "$PIDFILE" "$STARTED" "$ROUTES_WANTED" "$ZONES_WANTED" "$PAUSED" "$ZONES_HELD" 2>/dev/null || true
     [ -f "$TUNNEL_ENV" ] && printf 'STATE=disconnected\nSTOPPED=%s\n' "$(date +%s)" > "$TUNNEL_ENV" || true
 }
 
@@ -947,6 +950,9 @@ vpnc_connect() {
     } > "$TUNNEL_ENV.tmp"
     mv "$TUNNEL_ENV.tmp" "$TUNNEL_ENV"; chmod 644 "$TUNNEL_ENV"
 
+    # Связь есть — зоны, снятые на время обрыва, возвращаются все.
+    rm -f "$ZONES_HELD"
+
     # Реконнект во время паузы не должен её отменять: человек сказал
     # «как будто выключен», обрыв связи этого не меняет.
     if [ -f "$PAUSED" ]; then
@@ -972,6 +978,7 @@ tunnel_env_state() { # состояние
 }
 
 vpnc_disconnect() {
+    rm -f "$ZONES_HELD"
     clear_policy_dns
     clear_state_routes
     if [ -f "$GW_ROUTE" ]; then
@@ -1037,7 +1044,7 @@ cmd_suspend() {
     clear_policy_dns
     clear_state_routes
     [ "$(manifest_zones | grep -c .)" -gt 0 ] && clear_zones || flush_dns
-    : > "$PAUSED"
+    : > "$PAUSED"; rm -f "$ZONES_HELD"
     say "пауза: маршруты и зоны сняты, туннель (pid $(tunnel_pid)) оставлен поднятым"
 }
 
@@ -1050,7 +1057,45 @@ apply_wanted_zones() {
     # Все резолверы шлюза, а не первый: откажет он — имена найдёт второй.
     vpndns=$(dns_list "$vpndns")
     [ -n "$vpndns" ] || say "шлюз не прислал DNS — зоны со значением vpn пропущены"
-    awk -v d="$vpndns" '$2=="vpn" { if (d=="") next; $2=d } {print}' "$ZONES_WANTED" | apply_zones
+    awk -v d="$vpndns" '$2=="vpn" { if (d=="") next; $2=d } {print}' "$ZONES_WANTED" | zones_reachable | apply_zones
+}
+# Пока связи нет, пропускаем зоны, чей резолвер идёт через туннель: он не
+# ответит. Зоны с резолвером вне туннеля (публичный, домашний) остаются.
+zones_reachable() {
+    [ -f "$ZONES_HELD" ] || { cat; return 0; }
+    local zone dns port one dead dev; dev=$(tunnel_dev)
+    while read -r zone dns port; do
+        dead=0
+        for one in $(printf '%s' "$dns" | tr ',' ' '); do
+            [ "$(route -n get -host "$one" 2>/dev/null | awk '/interface:/{print $2; exit}')" != "$dev" ] || dead=1
+        done
+        [ "$dead" = 1 ] || printf '%s %s %s\n' "$zone" "$dns" "$port"
+    done
+}
+# Долгий обрыв при живой сессии: публичные имена рабочих доменов (сайт
+# компании) отвечает обычный DNS. Маршруты не трогаем — трафик к рабочим
+# сетям мимо туннеля не уходит. Внутренние имена в это время видит обычный
+# DNS: так решил владелец 2026-12-30.
+cmd_zones_hold() {
+    tunnel_alive || die "туннель не поднят — зоны придерживать незачем"
+    if [ -f "$PAUSED" ] || [ -f "$ZONES_HELD" ]; then say "зоны уже сняты"; return 0; fi
+    # «Весь DNS через VPN» — явный выбор человека, его обходить нельзя.
+    if grep -q '^all' "$DNS_APPLIED" 2>/dev/null; then say "весь DNS идёт через VPN — зоны не снимаю"; return 0; fi
+    : > "$ZONES_HELD"
+    # Поисковый суффикс шлюза — та же зона, только ключом scutil. Файл
+    # состояния и маршруты к резолверам остаются: по ним идёт проба связи.
+    [ ! -f "$DNS_APPLIED" ] || dns_scutil "remove $DNS_KEY" || true
+    apply_wanted_zones
+    say "связи нет — зоны через туннель временно сняты, маршруты на месте"
+}
+cmd_zones_release() {
+    [ -f "$ZONES_HELD" ] || { say "зоны не придержаны"; return 0; }
+    tunnel_alive || die "туннель не поднят — зоны вернёт подключение"
+    rm -f "$ZONES_HELD"
+    [ ! -f "$PAUSED" ] || return 0
+    apply_wanted_zones
+    apply_policy_dns
+    say "связь есть — зоны возвращены"
 }
 
 cmd_resume() {
@@ -1224,7 +1269,7 @@ esac
 # Меняющие команды — под замком. tunnel-start, tunnel-stop, cleanup и vpnc
 # берут его сами: им нельзя держать замок, пока выходит openconnect.
 case "$cmd" in
-    suspend|resume|route-add|route-del|zone-add|zone-del|dns-apply|dns-clear|dns-policy|socks-set|socks-clear)
+    suspend|resume|route-add|route-del|zone-add|zone-del|zones-hold|zones-release|dns-apply|dns-clear|dns-policy|socks-set|socks-clear)
         state_lock_or_die ;;
 esac
 case "$cmd" in
@@ -1281,6 +1326,8 @@ case "$cmd" in
         say "зона убрана из списка: $1"
         [ -f "$PAUSED" ] && exit 0
         apply_wanted_zones ;;
+    zones-hold)    cmd_zones_hold ;;
+    zones-release) cmd_zones_release ;;
     dns-policy)
         valid_dns_policy "${1:-}" "${2:-}" && [ "$#" -le 2 ] || die "dns-policy split|all [search-domain]"
         ensure_state_dir

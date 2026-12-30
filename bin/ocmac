@@ -82,6 +82,7 @@ PIDFILE="$STATE_DIR/openconnect.pid"
 TUN_STARTED="$STATE_DIR/openconnect.started"   # «pid время-запуска», пишет хелпер
 MANIFEST="$STATE_DIR/zones.state"
 PAUSED_FLAG="$STATE_DIR/paused"
+ZONES_HELD="$STATE_DIR/zones.held"       # хелпер снял зоны на время обрыва
 ROUTES_STATE="$STATE_DIR/routes.state"
 SOCKS_STATE="$STATE_DIR/socks.state"     # системный SOCKS, который поставили мы: "<сервис>\t<порт>" (старый формат — через пробел)
 OC_LOG="$STATE_DIR/openconnect.log"
@@ -667,12 +668,15 @@ helper_supports_dns_policy() {
     v=$("$h" version 2>/dev/null | awk '{print $2}')
     printf '%s\n' "$v" | awk -F. 'NF == 3 && /^[0-9]+[.][0-9]+[.][0-9]+$/ {exit !($1>0 || $2>=10)} NF != 3 || !/^[0-9]+[.][0-9]+[.][0-9]+$/ {exit 1}'
 }
-helper_supports_dns_list() {
+helper_at_least() { # x.y.z
     local h v
     h=${OCMAC_SELFTEST_HELPER:-$(helper_path)} || return 1
     v=$("$h" version 2>/dev/null | awk '{print $2}')
-    printf '%s\n' "$v" | awk -F. 'NF == 3 && /^[0-9]+[.][0-9]+[.][0-9]+$/ {exit !($1>0 || $2>10 || ($2==10 && $3>=1))} NF != 3 || !/^[0-9]+[.][0-9]+[.][0-9]+$/ {exit 1}'
+    [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s %s\n' "$v" "$1" | awk '{split($1,a,"."); split($2,b,"."); for (i=1;i<=3;i++) if (a[i]+0 != b[i]+0) exit !(a[i]+0 > b[i]+0); exit 0}'
 }
+helper_supports_dns_list() { helper_at_least 0.10.1; }
+helper_supports_zones_hold() { helper_at_least 0.10.2; }
 require_dns_policy_helper() {
     if [ "${P_DNS_MODE:-split}" = all ] || [ -n "${P_DNS_SEARCH:-}" ]; then
         helper_supports_dns_policy || die "DNS policy requires ocmac-helper 0.10.0 or newer: sudo ocmac install"
@@ -2546,6 +2550,7 @@ cmd_status() {
     done <<< "$(read_networks)"
     [ -n "$line" ] && ok "Маршруты" "$line" || skip "Маршруты" "networks.conf пуст"
     local zc; zc=$(manifest_zones | grep -c . || true)
+    [ ! -f "$ZONES_HELD" ] || warn "Зоны DNS" "сняты на время обрыва связи — вернутся сами"
     [ "$zc" -gt 0 ] && ok "Зоны /etc/resolver" "$zc наших: $(manifest_zones | tr '\n' ' ')" || skip "Зоны /etc/resolver" "наших нет"
     fi
     sup_alive && ok "Супервизор" "работает (pid $(cat "$SUP_PID"))" || skip "Супервизор" "не запущен"
@@ -3287,6 +3292,8 @@ cmd_supervise() {
     local starting_limit="${OCMAC_STARTING_LIMIT:-90}"
     # tick — прожитое без сна с прошлого круга; круг длиннее 20 с — это сон.
     local last_now=0 tick=0 lost_secs=0 starting_secs=0 last_nudge=0 nudge_soon=0
+    # Через сколько секунд без связи снять зоны, чей DNS в туннеле.
+    local hold_after="${OCMAC_DNS_HOLD_AFTER:-30}" hold_tried=0
     last_wake=$(wake_ts); last_iface=$(primary_iface)
     [ -n "$last_iface" ] || no_net=1
 
@@ -3388,7 +3395,7 @@ cmd_supervise() {
         # Отсчёт потери связи имеет смысл только в connected. Иначе после
         # паузы или чужого переподключения первая же неудачная проба увидит
         # «ждём три часа» и мгновенно порвёт живую сессию.
-        [ "$st" = connected ] || { probe_bad_since=0; lost_secs=0; rm -f "$LINK_LOST" 2>/dev/null || true; }
+        [ "$st" = connected ] || { probe_bad_since=0; lost_secs=0; hold_tried=0; rm -f "$LINK_LOST" 2>/dev/null || true; }
 
         if [ "$st" = starting ]; then starting_secs=$((starting_secs + tick)); else starting_secs=0; fi
 
@@ -3429,7 +3436,13 @@ cmd_supervise() {
                 fi
             elif [ "$st" = connected ]; then
                 if tunnel_probe; then
-                    backoff=5; lost_secs=0; nudge_soon=0
+                    backoff=5; lost_secs=0; nudge_soon=0; hold_tried=0
+                    # Обычно зоны возвращает сам реконнект; здесь — если связь
+                    # ожила без него или супервизор перезапускался.
+                    if [ -f "$ZONES_HELD" ]; then
+                        log "связь есть — возвращаю зоны DNS"
+                        priv zones-release >>"$SUP_LOG" 2>&1 || true
+                    fi
                     # маршруты могли слететь при пересоздании utun
                     local dev miss; dev=$(env_get TUNDEV); miss=""
                     while read -r net; do [ -n "$net" ] && [ "$(route_via "$net")" != "$dev" ] && miss="$miss $net"; done <<< "$(active_networks)"
@@ -3461,6 +3474,15 @@ cmd_supervise() {
                         lost_secs=$((lost_secs + tick))
                     fi
                     local waited=$lost_secs
+                    # До толчка: реконнект после него сам вернёт зоны, а в
+                    # обратном порядке мы сняли бы только что поставленные.
+                    if [ "$waited" -ge "$hold_after" ] && [ "$waited" -lt "$reconnect_grace" ] && [ "$hold_tried" = 0 ] && [ ! -f "$ZONES_HELD" ]; then
+                        hold_tried=1
+                        if helper_supports_zones_hold; then
+                            log "связи нет $waited с — снимаю зоны DNS через туннель, маршруты остаются"
+                            priv zones-hold >>"$SUP_LOG" 2>&1 || true
+                        fi
+                    fi
                     # Паузы openconnect между попытками растут до 100 с. SIGUSR2
                     # прерывает паузу и пробует ту же сессию сразу. Не чаще раза
                     # в минуту: сигнал обрывает и уже идущую попытку.
@@ -4404,7 +4426,7 @@ case "${1:-}" in
             install_csd_steps) install_csd_steps "${2:-}" ;;
             csd_system_status) load_profile "${2:-}"; csd_system_status "${3:-}" ;;
             cli_language) cli_lang_select "${2:-}" "${3:-}" ;;
-            helper_supports_upstream|helper_supports_dns_list|wake_sec) "$1" ;;
+            helper_supports_upstream|helper_supports_dns_list|helper_supports_zones_hold|wake_sec) "$1" ;;
             socks_apply|socks_clear_all|proxy_stop|proxy_cleanup) "$1" ;;
             app_sync_copy) app_sync_copy "${2:-}" ;;
             app_legacy_alias) app_legacy_alias "${2:-}" "${3:-}" ;;
