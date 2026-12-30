@@ -160,6 +160,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !CommandLine.arguments.contains("--stage") {
+            // Бандл обычный (LSUIElement=false, чтобы быть в Apps), поэтому при
+            // повторном открытии macOS сама возвращает режим .regular, и значок
+            // остаётся в Dock до перезапуска. Снова убираем его.
+            NSApp.setActivationPolicy(.accessory)
             WindowBridge.open(WindowID.connection)
         }
         return true
