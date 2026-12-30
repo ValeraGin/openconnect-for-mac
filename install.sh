@@ -168,7 +168,11 @@ if [ -n "$language" ]; then defaults write ru.ocmac.app InterfaceLanguage -strin
 "$ocmac" app upgrade
 "$ocmac" prepare
 sudo -- "$ocmac" install < /dev/tty
-if [ "$autostart" = 1 ]; then "$ocmac" app autostart on; fi
+# Login launch is optional: a failure here must not leave the app closed.
+if [ "$autostart" = 1 ] && ! "$ocmac" app autostart on; then
+    printf 'Launch at login is off. Retry later: ocmac app autostart on\n' >&2
+    printf 'Автозапуск не включён. Повторите позже: ocmac app autostart on\n' >&2
+fi
 if [ "$start" = 1 ]; then "$ocmac" app stop; "$ocmac" app start; fi
 printf '\nOpenConnect for Mac installed. Open your .ocmac profile, enter your username and connect.\n'
 printf 'OpenConnect for Mac установлен. Откройте файл .ocmac, введите свой логин и подключитесь.\n'

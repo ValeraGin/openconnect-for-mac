@@ -4026,6 +4026,21 @@ app_plist_body() { # путь к бандлу
 PLIST
 }
 
+# launchctl для агента приложения; самопроверка подставляет заглушку.
+app_launchctl() { "${OCMAC_SELFTEST_LAUNCHCTL:-launchctl}" "$@"; }
+# bootout возвращается раньше, чем прежний агент выгружен, и bootstrap сразу
+# следом отвечает «5: Input/output error». Ждём выгрузки и повторяем загрузку.
+app_agent_load() { # uid
+    local target="gui/$1/$APP_LABEL" i=0 err=""
+    app_launchctl bootout "$target" 2>/dev/null || true
+    while app_launchctl print "$target" >/dev/null 2>&1 && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+    for i in 1 2 3 4 5; do
+        err=$(app_launchctl bootstrap "gui/$1" "$APP_PLIST" 2>&1) && return 0
+        sleep 0.5
+    done
+    printf '%s\n' "$err" >&2
+    return 1
+}
 cmd_app() {
     local uid; uid=$(id -u)
     local a; a=$(app_path) || true
@@ -4081,16 +4096,24 @@ cmd_app() {
                     [ -n "$a" ] || die "не найден ocmac.app"
                     # В плист — копия в ~/Applications: путь не меняется от
                     # версии к версии. Сборка из дерева проекта — как есть.
-                    local stable; stable=$(app_sync_copy "$a")
+                    # ~/Applications может быть ссылкой на копию в /Applications.
+                    local stable copy=""; stable=$(app_sync_copy "$a")
+                    [ ! -d "$APP_USER_COPY" ] || copy=$(cd "$APP_USER_COPY" && pwd -P)
                     case "$stable" in
-                        "$APP_USER_COPY"|*/opt/openconnect-for-mac/ocmac.app) ;;
+                        "$APP_USER_COPY"|"${copy:-$APP_USER_COPY}"|*/opt/openconnect-for-mac/ocmac.app) ;;
                         *) warn "автозапуск" "путь $stable из дерева проекта; после переустановки повторите ocmac app autostart on" ;;
                     esac
                     mkdir -p "$HOME/Library/LaunchAgents"
+                    # Уже включён с тем же путём — не выгружать: это закрыло бы
+                    # работающее приложение ради того же самого.
+                    if [ "$(cat "$APP_PLIST" 2>/dev/null)" = "$(app_plist_body "$stable")" ] \
+                        && app_launchctl print "gui/$uid/$APP_LABEL" >/dev/null 2>&1; then
+                        ok "автозапуск включён" "$stable"; return 0
+                    fi
                     app_plist_body "$stable" > "$APP_PLIST"
                     plutil -lint "$APP_PLIST" >/dev/null || die "плист не разобрался"
-                    launchctl bootout "gui/$uid/$APP_LABEL" 2>/dev/null || true
-                    launchctl bootstrap "gui/$uid" "$APP_PLIST" && ok "автозапуск включён" "$stable" ;;
+                    app_agent_load "$uid" || die "автозапуск не включился — повторите: ocmac app autostart on"
+                    ok "автозапуск включён" "$stable" ;;
                 off)
                     launchctl bootout "gui/$uid/$APP_LABEL" 2>/dev/null || true
                     rm -f "$APP_PLIST"; ok "автозапуск выключен" ;;

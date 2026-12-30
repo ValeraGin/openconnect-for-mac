@@ -19,7 +19,7 @@ def executable(path, body):
     path.chmod(0o755)
 
 
-def scenario(*args, brew=True, tools=True, answer='y', system='Darwin', uid='501', version='15.0', embedded=False, old_ocmac='', command_string=False, migrated_profile=False, installed=False, head_fail=False):
+def scenario(*args, brew=True, tools=True, answer='y', system='Darwin', uid='501', version='15.0', embedded=False, old_ocmac='', command_string=False, migrated_profile=False, installed=False, head_fail=False, autostart_fail=False):
     tmp = tempfile.TemporaryDirectory(prefix='ocmac installer test ')
     base = Path(tmp.name)
     fake = base / 'bin'
@@ -33,7 +33,7 @@ def scenario(*args, brew=True, tools=True, answer='y', system='Darwin', uid='501
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith('OCMAC_')}
     env = dict(clean_env, HOME=str(base / 'home'), PATH=f'{fake}:/usr/bin:/bin:/usr/sbin:/sbin',
                TEST_BASE=str(base), TEST_LOG=str(log), TEST_OLD=old_ocmac, TEST_MIGRATED=str(int(migrated_profile)),
-               TEST_HEAD_FAIL=str(int(head_fail)))
+               TEST_HEAD_FAIL=str(int(head_fail)), TEST_AUTOSTART_FAIL=str(int(autostart_fail)))
     # Only replace the fallback Homebrew locations so a real local brew cannot be used.
     script = (ROOT / 'install.sh').read_text().replace('/opt/homebrew/bin/brew', shlex.quote(str(fake / 'brew')))
     script = script.replace('/usr/local/bin/brew', shlex.quote(str(fake / 'brew')))
@@ -87,6 +87,7 @@ case "$1" in
             mkdir -p "$HOME/.config/ocmac/profiles"
             printf 'migrated profile\\n' > "$HOME/.config/ocmac/profiles/office.ocmac"
         fi ;;
+    app) if [ "${2:-}" = autostart ] && [ "$TEST_AUTOSTART_FAIL" = 1 ]; then exit 1; fi ;;
     profile-check|import) exec /bin/bash ''' + shlex.quote(str(ROOT / 'bin/ocmac')) + ''' "$@" ;;
 esac
 ''')
@@ -257,6 +258,13 @@ def main():
         assert 'ocmac app autostart' not in (base / 'calls').read_text()
         assert 'ocmac app upgrade' in (base / 'calls').read_text()
     print('OK: optional app start and login launch')
+
+    tmp, base, code, output, _ = scenario(autostart_fail=True)
+    with tmp:
+        assert code == 0 and 'ocmac app autostart on' in output, output
+        assert 'ocmac app start' in (base / 'calls').read_text()
+        assert 'OpenConnect for Mac installed' in output, output
+    print('OK: failed login launch still starts the app and finishes setup')
 
     tmp, base, code, output, rerun = scenario('--head')
     with tmp:

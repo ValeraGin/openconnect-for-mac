@@ -979,6 +979,35 @@ STUB
     hru=$(OCMAC_LANG=ru run --help)
     has "язык: OCMAC_LANG главнее настройки" "OpenConnect для macOS" "$hru"
 
+    # Автозапуск: launchd выгружает прежний агент не сразу. Заглушка отвечает
+    # на print ещё три раза после bootout и отказывает первой загрузке.
+    local ah="$tmp/apphome"; mkdir -p "$ah/real/OpenConnect for Mac.app/Contents" "$ah/Applications"
+    ln -s "$ah/real/OpenConnect for Mac.app" "$ah/Applications/OpenConnect for Mac.app"
+    cat > "$ah/launchctl" <<'STUB'
+#!/bin/bash
+d=$(dirname "$0"); echo "$1" >> "$d/calls"
+left=$(cat "$d/left" 2>/dev/null || echo 0)
+case "$1" in
+    print) [ -f "$d/loaded" ] && exit 0; [ "$left" -gt 0 ] || exit 113; echo $((left - 1)) > "$d/left" ;;
+    bootout) [ -f "$d/loaded" ] || exit 3; rm "$d/loaded"; echo 3 > "$d/left" ;;
+    bootstrap)
+        if [ "$left" -gt 0 ] || [ -f "$d/refuse" ] || [ ! -f "$d/tried" ]; then
+            : > "$d/tried"; echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
+        fi
+        : > "$d/loaded" ;;
+esac
+STUB
+    chmod +x "$ah/launchctl"; : > "$ah/loaded"
+    app_on() { HOME="$ah" OCMAC_APP="$(cd "$ah/real/OpenConnect for Mac.app" && pwd -P)" OCMAC_SELFTEST_LAUNCHCTL="$ah/launchctl" run app autostart on; }
+    out=$(app_on || true)
+    has "автозапуск: ждёт выгрузки и повторяет загрузку" "автозапуск включён" "$out"
+    is "автозапуск: загружен со второй попытки" 2 "$(grep -c bootstrap "$ah/calls" || true)"
+    hasnt "автозапуск: копия по ссылке — не «дерево проекта»" "из дерева проекта" "$out"
+    : > "$ah/calls"; app_on >/dev/null || true
+    is "автозапуск: уже включён — приложение не выгружается" 0 "$(grep -c bootout "$ah/calls" || true)"
+    : > "$ah/refuse"; rm -f "$ah/loaded"
+    is "автозапуск: отказ launchd — ошибка, а не молчание" "fail" "$( (app_on >/dev/null 2>&1) && echo ok || echo fail)"
+
     # Обновление через Homebrew: ссылка opt переезжает на новый каталог, а файл
     # старой версии не меняется. Первый круг — старая версия, во время паузы
     # ссылка пропадает, затем указывает на битый файл, затем на новую версию.

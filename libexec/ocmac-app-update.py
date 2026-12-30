@@ -61,6 +61,14 @@ def pids(binary):
     return [int(x) for x in result.stdout.split() if x.isdigit()]
 
 
+def bootstrap(uid, plist):
+    # launchd may still be unloading the previous job after bootout returned.
+    for attempt in range(5):
+        if attempt: time.sleep(0.5)
+        if run(['/bin/launchctl', 'bootstrap', f'gui/{uid}', str(plist)]).returncode == 0: return True
+    return False
+
+
 def update(source, home, start=False):
     expected = validate(source)
     dest = home / 'Applications/OpenConnect for Mac.app'
@@ -117,7 +125,7 @@ def update(source, home, start=False):
             plist.parent.mkdir(parents=True, exist_ok=True)
             plist.write_bytes(plistlib.dumps({'Label': LABEL, 'ProgramArguments': [str(new_binary)],
                                              'RunAtLoad': True, 'LimitLoadToSessionType': 'Aqua'}))
-            if run(['/bin/launchctl', 'bootstrap', f'gui/{uid}', str(plist)]).returncode:
+            if not bootstrap(uid, plist):
                 raise RuntimeError('Could not restore launch at login')
         elif start or running:
             if run(['/usr/bin/open', str(dest)]).returncode: raise RuntimeError('Could not open the updated app')
@@ -136,7 +144,7 @@ def update(source, home, start=False):
             if prior_new_plist is None: new_plist.unlink(missing_ok=True)
             else: new_plist.write_bytes(prior_new_plist)
             for path, data in original_plists.items(): path.write_bytes(data)
-            for path, _ in agents: run(['/bin/launchctl', 'bootstrap', f'gui/{uid}', str(path)])
+            for path, _ in agents: bootstrap(uid, path)
             if running and not agents: run(['/usr/bin/open', str(dest)])
         raise
     finally:

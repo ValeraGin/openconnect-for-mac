@@ -75,9 +75,19 @@ class AppUpdateTest(unittest.TestCase):
         self.assertTrue(self.alias.exists());self.assertFalse((self.agent.parent/'ru.ocmac.app.plist').exists())
     def test_bootstrap_failure_restores_previous_app(self):
         self.fail_bootstrap=True
-        with patch.object(u,'run',side_effect=self.run_command):
+        with patch.object(u,'run',side_effect=self.run_command),patch.object(u.time,'sleep'):
             with self.assertRaisesRegex(RuntimeError,'launch at login'):u.update(self.source,self.home)
         self.assertEqual(u.info(self.dest)['CFBundleExecutable'],'previous-app');self.assertTrue(self.agent.exists())
+    def test_bootstrap_is_retried_while_launchd_unloads(self):
+        tries=[]
+        def command(args):
+            result=self.run_command(args)
+            if 'bootstrap' in args:
+                tries.append(args)
+                if len(tries)<3:result.returncode=5
+            return result
+        with patch.object(u,'run',side_effect=command),patch.object(u.time,'sleep'):u.update(self.source,self.home)
+        self.assertEqual(len(tries),3);self.assertEqual(u.info(self.dest)['CFBundleExecutable'],'ocmac-app')
     def test_failed_staged_move_restores_previous_app(self):
         original=Path.rename
         def rename(path,target):

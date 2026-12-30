@@ -405,3 +405,4 @@ UpstreamProxy: нужен http://host:port или socks5://host:port без ло
 UpstreamProxy: нужен ocmac-helper 0.8.3 или новее — sudo ocmac install	UpstreamProxy: ocmac-helper 0.8.3 or later required — sudo ocmac install
 CSD: обновите системную часть: sudo ocmac install	CSD: update the system components: sudo ocmac install
 Укажите URL рабочего ресурса с http:// или https://	Enter the work resource URL starting with http:// or https://
+автозапуск не включился — повторите: ocmac app autostart on	launch at login was not enabled — retry: ocmac app autostart on
