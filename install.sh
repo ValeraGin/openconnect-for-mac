@@ -110,8 +110,21 @@ if [ "$head" = 1 ]; then
     "$brew_bin" install --HEAD --fetch-HEAD --skip-link "$formula"
     # --skip-link may move opt/ to HEAD while bin/ still points at stable.
     # Unlink the actual linked keg, not the keg selected through opt/.
-    "$brew_bin" ruby -e 'require "keg"; ref = HOMEBREW_LINKED_KEGS/"openconnect-for-mac"; if ref.symlink? && ref.directory?; keg = Keg.new(ref.realpath); keg.lock { keg.unlink }; end'
-    "$brew_bin" link --HEAD "$formula"
+    # `brew link --HEAD` takes the first HEAD keg it finds, which can be an old
+    # one when several are installed. Link the most recently installed instead.
+    "$brew_bin" ruby -e '
+        require "keg"
+        require "tab"
+        heads = (HOMEBREW_CELLAR/"openconnect-for-mac").subdirs.map { |dir| Keg.new(dir) }.select { |keg| keg.version.head? }
+        newest = heads.max_by { |keg| keg.tab.time.to_i } or abort "No HEAD build found"
+        ref = HOMEBREW_LINKED_KEGS/"openconnect-for-mac"
+        if ref.symlink? && ref.directory?
+          linked = Keg.new(ref.realpath)
+          linked.lock { linked.unlink }
+        end
+        newest.lock { newest.link }
+        puts "Linked #{newest}"
+    '
 elif ! "$brew_bin" list --versions "$formula" >/dev/null 2>&1; then
     "$brew_bin" install "$formula"
 else

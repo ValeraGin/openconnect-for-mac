@@ -19,6 +19,46 @@ def executable(path, body):
     path.chmod(0o755)
 
 
+def check_newest_head():
+    """Run the embedded Homebrew script against stub kegs."""
+    source = (ROOT / 'install.sh').read_text()
+    script = source.split('"$brew_bin" ruby -e \'', 1)[1].split("\n    '\n", 1)[0]
+    with tempfile.TemporaryDirectory(prefix='ocmac head test ') as name:
+        base = Path(name).resolve()
+        rack = base / 'Cellar/openconnect-for-mac'
+        # Alphabetical order puts the old build first, as in the real failure.
+        for keg, installed in (('0.27.0', 900), ('HEAD-28e1b2d', 100), ('HEAD-57b7146', 300), ('HEAD-9999999', 200)):
+            (rack / keg).mkdir(parents=True)
+            (rack / keg / 'time').write_text(str(installed))
+        (base / 'linked').mkdir()
+        (base / 'linked/openconnect-for-mac').symlink_to(rack / 'HEAD-28e1b2d')
+        (base / 'tab.rb').write_text('')
+        (base / 'keg.rb').write_text('''require "pathname"
+class Pathname
+  def /(other); self + other; end
+  def subdirs; children.select(&:directory?).sort; end
+end
+Version = Struct.new(:text) { def head?; text.start_with?("HEAD"); end }
+Tab = Struct.new(:time)
+class Keg
+  def initialize(path); @path = path; end
+  def version; Version.new(@path.basename.to_s); end
+  def tab; Tab.new((@path/"time").read.to_i); end
+  def lock; yield; end
+  def unlink; puts("unlink #{@path.basename}"); end
+  def link; puts("link #{@path.basename}"); end
+  def to_s; @path.to_s; end
+end
+HOMEBREW_CELLAR = Pathname(ENV.fetch("TEST_BASE"))/"Cellar"
+HOMEBREW_LINKED_KEGS = Pathname(ENV.fetch("TEST_BASE"))/"linked"
+''')
+        result = subprocess.run(['ruby', '-I', str(base), '-e', script], env=dict(os.environ, TEST_BASE=str(base)),
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines()[:2] == ['unlink HEAD-28e1b2d', 'link HEAD-57b7146'], result.stdout
+    print('OK: the newest of several HEAD builds is linked')
+
+
 def scenario(*args, brew=True, tools=True, answer='y', system='Darwin', uid='501', version='15.0', embedded=False, old_ocmac='', command_string=False, migrated_profile=False, installed=False, head_fail=False, autostart_fail=False):
     tmp = tempfile.TemporaryDirectory(prefix='ocmac installer test ')
     base = Path(tmp.name)
@@ -275,13 +315,13 @@ def main():
         calls = (base / 'calls').read_text()
         assert 'brew reinstall --HEAD' not in calls
         assert 'brew install --HEAD --fetch-HEAD --skip-link' in calls
-        assert 'brew link --HEAD' in calls
+        assert 'newest.link' in calls and 'brew link --HEAD' not in calls
     print('OK: explicit HEAD install and refresh')
     tmp, base, code, output, _ = scenario('--head', installed=True)
     with tmp:
         assert code == 0, output
         calls = (base / 'calls').read_text()
-        assert calls.index('brew install --HEAD --fetch-HEAD --skip-link') < calls.index('brew ruby') < calls.index('brew link --HEAD')
+        assert calls.index('brew install --HEAD --fetch-HEAD --skip-link') < calls.index('brew ruby') < calls.index('newest.link')
         assert 'HOMEBREW_LINKED_KEGS/"openconnect-for-mac"' in calls
     tmp, base, code, output, _ = scenario('--head', installed=True, head_fail=True)
     with tmp:
@@ -297,6 +337,7 @@ def main():
         assert 'ocmac import' not in (base / 'calls').read_text()
     print('OK: migration cannot be overwritten by a same-name installer profile')
 
+    check_newest_head()
     check_csd_plan()
 
 
